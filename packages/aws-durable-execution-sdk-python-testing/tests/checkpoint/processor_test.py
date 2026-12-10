@@ -13,7 +13,6 @@ from aws_durable_execution_sdk_python.lambda_service import (
     OperationStatus,
     OperationType,
     OperationUpdate,
-    StateOutput,
     WaitDetails,
 )
 
@@ -234,58 +233,33 @@ def test_process_checkpoint_updates_execution_state():
     assert any(op.operation_id == "test-id" for op in refreshed.operations)
 
 
-def test_get_execution_state():
-    """Test getting execution state."""
-    store = Mock(spec=ExecutionStore)
-    scheduler = Mock(spec=Scheduler)
-    processor = CheckpointProcessor(store, scheduler)
+def test_get_execution_state_continues_from_emitted_marker() -> None:
+    processor, _, _, token = _make_processor_with_started_execution()
+    response = processor.process_checkpoint(
+        token,
+        [
+            OperationUpdate(
+                operation_id="step",
+                operation_type=OperationType.STEP,
+                action=OperationAction.START,
+            )
+        ],
+        "start-step",
+    )
 
-    # Mock execution
-    execution = Mock(spec=Execution)
-    navigable_ops = [Mock()]
-    execution.get_navigable_operations.return_value = navigable_ops
-
-    store.load.return_value = execution
-
-    checkpoint_token = "test-token"  # noqa: S105
-
-    with patch.object(CheckpointToken, "from_str") as mock_from_str:
-        mock_token = Mock()
-        mock_token.execution_arn = "arn:test"
-        mock_from_str.return_value = mock_token
-
-        result = processor.get_execution_state(checkpoint_token, "next-marker", 500)
-
-    # Verify calls
-    store.load.assert_called_once_with("arn:test")
-    execution.get_navigable_operations.assert_called_once()
-
-    # Verify result
-    assert isinstance(result, StateOutput)
-    assert result.operations == navigable_ops
-    assert result.next_marker is None
+    assert response.checkpoint_token is not None
+    first = processor.get_execution_state(response.checkpoint_token, "", max_items=1)
+    assert [op.operation_type for op in first.operations] == [OperationType.EXECUTION]
+    assert first.next_marker is not None
+    last = processor.get_execution_state(response.checkpoint_token, first.next_marker)
+    assert [op.operation_id for op in last.operations] == ["step"]
+    assert last.next_marker is None
 
 
-def test_get_execution_state_default_max_items():
-    """Test getting execution state with default max_items."""
-    store = Mock(spec=ExecutionStore)
-    scheduler = Mock(spec=Scheduler)
-    processor = CheckpointProcessor(store, scheduler)
-
-    execution = Mock(spec=Execution)
-    execution.get_navigable_operations.return_value = []
-    store.load.return_value = execution
-
-    checkpoint_token = "test-token"  # noqa: S105
-
-    with patch.object(CheckpointToken, "from_str") as mock_from_str:
-        mock_token = Mock()
-        mock_token.execution_arn = "arn:test"
-        mock_from_str.return_value = mock_token
-
-        result = processor.get_execution_state(checkpoint_token, "next-marker")
-
-    assert isinstance(result, StateOutput)
+def test_get_execution_state_rejects_an_invalid_marker() -> None:
+    processor, _, _, token = _make_processor_with_started_execution()
+    with pytest.raises(InvalidParameterValueException, match="Invalid marker"):
+        processor.get_execution_state(token, "next-marker")
 
 
 def test_process_checkpoint_idempotent_replay():

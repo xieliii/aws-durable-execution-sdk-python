@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
@@ -913,7 +914,7 @@ class OperationPaginatorState:
         return cls(
             execution=execution,
             pinned_token_sequence=execution.token_sequence,
-            snapshot_operations=list(execution.operations),
+            snapshot_operations=execution.get_navigable_operations(),
         )
 
     def page(
@@ -926,10 +927,9 @@ class OperationPaginatorState:
         ``max_size_bytes`` and, when given, ``max_items``. Second element
         of the tuple is a marker for the next page, or ``None`` when the
         page fits everything."""
-        start_idx = self._resolve_marker(marker)
-        return self._walk_page(
-            self.snapshot_operations, start_idx, max_size_bytes, max_items
-        )
+        visible = self._replay_operations()
+        start_idx = self._resolve_marker(marker, len(visible))
+        return self._walk_page(visible, start_idx, max_size_bytes, max_items)
 
     def unseen_operations(self) -> list[Operation]:
         """Operations whose ``operation_last_touched_seq`` is strictly
@@ -957,6 +957,28 @@ class OperationPaginatorState:
 
     # --- internals -------------------------------------------------
 
+    def _replay_operations(self) -> list[Operation]:
+        """Return operations in snapshot order, omitting descendants of pruning contexts."""
+        children: dict[str | None, list[str]] = defaultdict(list)
+        pending: list[str] = []
+        for op in self.snapshot_operations:
+            children[op.parent_id].append(op.operation_id)
+            if (
+                op.operation_type is OperationType.CONTEXT
+                and op.status in (OperationStatus.SUCCEEDED, OperationStatus.FAILED)
+                and not (op.context_details and op.context_details.replay_children)
+            ):
+                pending.append(op.operation_id)
+
+        hidden: set[str] = set()
+        while pending:
+            # A completed context can itself belong to a pruned subtree. Expand
+            # its children once, regardless of their position in the snapshot.
+            descendants = children.pop(pending.pop(), ())
+            hidden.update(descendants)
+            pending.extend(descendants)
+        return [op for op in self.snapshot_operations if op.operation_id not in hidden]
+
     def _walk_page(
         self,
         ops: list[Operation],
@@ -982,14 +1004,14 @@ class OperationPaginatorState:
         # floor at 1 to guarantee pagination always advances.
         return max(self.execution.operation_size_bytes.get(op.operation_id, 0), 1)
 
-    def _resolve_marker(self, marker: str | None) -> int:
+    def _resolve_marker(self, marker: str | None, visible_count: int) -> int:
         if marker is None:
             return 0
         seq, idx = self._decode_marker(marker)
         if seq != self.pinned_token_sequence:
             msg = "Invalid marker"
             raise InvalidParameterValueException(msg)
-        if idx < 0 or idx > len(self.snapshot_operations):
+        if idx < 0 or idx > visible_count:
             msg = "Invalid marker"
             raise InvalidParameterValueException(msg)
         return idx

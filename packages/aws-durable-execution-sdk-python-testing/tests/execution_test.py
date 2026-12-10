@@ -12,6 +12,7 @@ from aws_durable_execution_sdk_python.execution import (
     InvocationStatus,
 )
 from aws_durable_execution_sdk_python.lambda_service import (
+    ContextDetails,
     ErrorObject,
     Operation,
     OperationStatus,
@@ -1429,6 +1430,113 @@ def _make_execution_with_ops(
     if touched:
         execution.operation_last_touched_seq = dict(touched)
     return execution
+
+
+@pytest.fixture
+def replay_tree() -> Execution:
+    # A retained context inside a pruned subtree cannot make that subtree visible.
+    def context(
+        name: str,
+        parent: str | None = None,
+        *,
+        status: OperationStatus = OperationStatus.SUCCEEDED,
+        replay: bool = False,
+    ) -> Operation:
+        return Operation(
+            name,
+            OperationType.CONTEXT,
+            status,
+            parent_id=parent,
+            context_details=ContextDetails(replay_children=replay),
+        )
+
+    def step(name: str, parent: str) -> Operation:
+        return Operation(
+            name, OperationType.STEP, OperationStatus.SUCCEEDED, parent_id=parent
+        )
+
+    operations = [
+        context("closed", status=OperationStatus.FAILED),
+        context("running", "closed", status=OperationStatus.STARTED),
+        context("nested", "running", replay=True),
+        step("hidden", "nested"),
+        context("retained", replay=True),
+        step("visible", "retained"),
+        context("completed", "retained"),
+        step("also-hidden", "completed"),
+        context("open", status=OperationStatus.STARTED),
+        step("pending-child", "open"),
+        step("orphan", "missing"),
+    ]
+    execution = Execution("test-arn", _make_start_input(), operations)
+    for op in operations:
+        execution.touch_operation(op.operation_id)
+    return execution
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("max_bytes", "max_items"), [(100, 2), (2, None)])
+def test_replay_tree_is_filtered_before_paging(
+    replay_tree: Execution, reverse: bool, max_bytes: int, max_items: int | None
+) -> None:
+    expected = [
+        "closed",
+        "retained",
+        "visible",
+        "completed",
+        "open",
+        "pending-child",
+        "orphan",
+    ]
+    if reverse:
+        replay_tree.operations.reverse()
+        expected.reverse()
+
+    paginator = OperationPaginatorState.pin(replay_tree)
+    pages: list[list[str]] = []
+    marker: str | None = None
+    while True:
+        ops, marker = paginator.page(marker, max_bytes, max_items)
+        pages.append([op.operation_id for op in ops])
+        if marker is None:
+            break
+    assert pages == [expected[0:2], expected[2:4], expected[4:6], expected[6:7]]
+    assert paginator.unseen_operations() == replay_tree.operations
+
+
+@pytest.mark.parametrize("filesystem", [False, True], ids=["memory", "filesystem"])
+def test_invocation_inputs_keep_updated_ids_separate_from_replay_state(
+    replay_tree: Execution, filesystem: bool, tmp_path: Path
+) -> None:
+    store = (
+        FileSystemExecutionStore.create(tmp_path)
+        if filesystem
+        else InMemoryExecutionStore()
+    )
+    store.save(replay_tree)
+    execution = store.load(replay_tree.durable_execution_arn)
+    for invoker in (InProcessInvoker(Mock(), Mock()), LambdaInvoker(Mock())):
+        invocation = invoker.create_invocation_input(execution)
+        assert [
+            op.operation_id for op in invocation.initial_execution_state.operations
+        ] == [
+            "closed",
+            "retained",
+            "visible",
+            "completed",
+            "open",
+            "pending-child",
+            "orphan",
+        ]
+        assert "hidden" in invocation.updated_operation_ids
+    assert execution.get_navigable_operations() == replay_tree.operations
+
+
+def test_marker_counts_only_visible_operations(replay_tree: Execution) -> None:
+    paginator = OperationPaginatorState.pin(replay_tree)
+    # Index eight is inside the eleven stored operations but beyond seven visible ones.
+    with pytest.raises(InvalidParameterValueException, match="Invalid marker"):
+        paginator.page(f"{replay_tree.token_sequence}:8", 100)
 
 
 def test_paginator_page_returns_all_ops_when_max_bytes_is_huge():

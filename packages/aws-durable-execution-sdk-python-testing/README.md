@@ -54,6 +54,11 @@ The runner skips waits by default, so the 1-hour wait ends at once. Pass `skip_t
 
 `result.result` and each operation's `result` hold the serialized value. `get_step`, `get_wait`, `get_context`, `get_callback`, and `get_invoke` find an operation by name.
 
+On resume, the handler receives the result or error of each completed child context.
+Its descendants appear in replay state only when the context retains them with
+`ReplayChildren`. Test result inspection and execution history still include the
+steps that ran inside the context.
+
 ## Common uses
 
 ### Complete a callback
